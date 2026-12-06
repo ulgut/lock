@@ -1,13 +1,14 @@
 #pragma once
-#include "lock/bench/workload.h"
 #include "lock/bench/latency_samples.h"
+#include "lock/bench/workload.h"
 #include "lock/locks/backend.h"
-#include "lock/rdma/transport.h"
 #include "lock/locks/peer_completion.h"
+#include "lock/rdma/transport.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 namespace lock {
@@ -29,16 +30,56 @@ struct ClientConfig {
     bool cas_release_guarded = false;
     bool handoff_peer_read = false;
     bool handoff_gc = false;
+    bool external_work = false;
 };
+
+struct LockEvent {
+    enum class Kind { Acquired, Released };
+    Kind kind;
+    RequestId request;
+    LockId lock;
+};
+
 class ClientEngine {
 public:
     ClientEngine(rdma::Transport& net, ClientConfig cfg);
     void run();
-private:
+
+    // Use these methods from one event-loop thread instead of run(). Start
+    // joins the all-client READY barrier before accepting any acquisitions.
+    void start_external();
+
+    // A request ID identifies one attempt. Start protected work only after
+    // receiving Acquired for that ID. No ID means retry after polling.
+    std::optional<RequestId> acquire_external(LockId lock);
+
+    // Release only after the application has made its work visible and
+    // stopped touching the data. Released is local, not a retirement ACK.
+    void release_external(RequestId request);
+
+    // Drive the protocol and replace events with the newly delivered batch.
+    void poll_external(std::vector<LockEvent> &events);
+
+    // Stop admitting work, then keep polling and releasing existing requests
+    // until the collective Stop completes.
+    void stop_external();
+    bool external_stopped() const { return server_stopped_; }
+
+  private:
     // Hardware-free event-order regression tests drive the real client state machine.
     friend struct ClientEngineTestAccess;
     using Clock = std::chrono::steady_clock;
-    enum class Phase { Idle, WaitGrant, WaitOrder, WaitCas, Writing, EmptyCriticalSection, WaitRelease, WaitCasRelease };
+    enum class Phase {
+        Idle,
+        WaitGrant,
+        WaitOrder,
+        WaitCas,
+        Writing,
+        EmptyCriticalSection,
+        ExternalCriticalSection,
+        WaitRelease,
+        WaitCasRelease
+    };
     enum class Purpose { AcquireCas, DataWrite, ReleaseCas, ReleaseWrite, PredecessorRead };
     struct Operation {
         Phase phase = Phase::Idle;
@@ -109,6 +150,10 @@ private:
     uint64_t read_attempts_ = 0, local_probes_ = 0;
     uint64_t read_misses_ = 0, read_skipped_ = 0;
     uint64_t redundant_handoffs_ = 0;
+    bool external_ready_ = false;
+    bool external_stopping_ = false;
+    std::vector<rdma::Completion> external_completions_;
+    std::vector<LockEvent> external_events_;
     bool stop_sent_ = false;
     bool server_stopped_ = false;
     uint64_t next_sequence_ = 1;
@@ -118,6 +163,9 @@ private:
     LatencySamples latency_samples_;
     WorkId track(size_t slot, Purpose purpose);
     void submit(size_t slot);
+    void submit(size_t slot, LockId lock);
+    void start_barrier(std::vector<rdma::Completion> &completions);
+    void stop_if_drained();
     void post_cas(size_t slot);
     void begin_critical_section(size_t slot);
     void finish_empty_sections();

@@ -1,0 +1,324 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0fe5901..413f02f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -10,6 +10,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_C_FLAGS} -std=c++11")
+ 
+ # Link Options
+ set(LINKS_FLAGS "-lcityhash -lboost_system -lboost_coroutine -lpthread -libverbs -lmemcached")
++option(SHERMAN_STANDARD_VERBS "Host-DRAM locks and standard verbs on an IB fabric" OFF)
++if(SHERMAN_STANDARD_VERBS)
++    add_definitions(-DSHERMAN_STANDARD_VERBS)
++endif()
+ 
+ set(INCLUDE_BASE ${PROJECT_SOURCE_DIR}/include)
+ include_directories(${INCLUDE_BASE})
+diff --git a/include/HugePageAlloc.h b/include/HugePageAlloc.h
+index 2213184..3f99aca 100644
+--- a/include/HugePageAlloc.h
++++ b/include/HugePageAlloc.h
+@@ -11,10 +11,15 @@
+ char *getIP();
+ inline void *hugePageAlloc(size_t size) {
+ 
+-    void *res = mmap(NULL, size, PROT_READ | PROT_WRITE,
+-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
++#ifdef SHERMAN_STANDARD_VERBS
++    const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
++#else
++    const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB;
++#endif
++    void *res = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+     if (res == MAP_FAILED) {
+         Debug::notifyError("%s mmap failed!\n", getIP());
++        std::abort();
+     }
+ 
+     return res;
+diff --git a/include/Rdma.h b/include/Rdma.h
+index 5a465c7..ae8370a 100644
+--- a/include/Rdma.h
++++ b/include/Rdma.h
+@@ -56,7 +56,11 @@ struct Region {
+ };
+ 
+ //// Resource.cpp
++#ifdef SHERMAN_STANDARD_VERBS
++bool createContext(RdmaContext *context, uint8_t port = 1, int gidIndex = 0,
++#else
+ bool createContext(RdmaContext *context, uint8_t port = 1, int gidIndex = 3,
++#endif
+                    uint8_t devIndex = 0);
+ bool destoryContext(RdmaContext *context);
+ 
+@@ -72,8 +76,10 @@ bool createQueuePair(ibv_qp **qp, ibv_qp_type mode, ibv_cq *send_cq,
+                      ibv_cq *recv_cq, RdmaContext *context,
+                      uint32_t qpsMaxDepth = 128, uint32_t maxInlineData = 0);
+ 
++#ifndef SHERMAN_STANDARD_VERBS
+ bool createDCTarget(ibv_exp_dct **dct, ibv_cq *cq, RdmaContext *context,
+                     uint32_t qpsMaxDepth = 128, uint32_t maxInlineData = 0);
++#endif
+ void fillAhAttr(ibv_ah_attr *attr, uint32_t remoteLid, uint8_t *remoteGid,
+                 RdmaContext *context);
+ 
+diff --git a/src/DirectoryConnection.cpp b/src/DirectoryConnection.cpp
+index 0522ca1..84ba2b7 100644
+--- a/src/DirectoryConnection.cpp
++++ b/src/DirectoryConnection.cpp
+@@ -22,10 +22,16 @@ DirectoryConnection::DirectoryConnection(uint16_t dirID, void *dsmPool,
+ 
+   // on-chip lock memory
+   if (dirID == 0) {
+-    this->lockPool = (void *)define::kLockStartAddr;
+     this->lockSize = define::kLockChipMemSize;
++#ifdef SHERMAN_STANDARD_VERBS
++    this->lockPool = calloc(1, this->lockSize);
++    if (!this->lockPool) std::abort();
++#else
++    this->lockPool = (void *)define::kLockStartAddr;
++#endif
+     this->lockMR = createMemoryRegionOnChip((uint64_t)this->lockPool,
+                                             this->lockSize, &ctx);
++    if (!this->lockMR) std::abort();
+     this->lockLKey = lockMR->lkey;
+   }
+ 
+diff --git a/src/rdma/Operation.cpp b/src/rdma/Operation.cpp
+index 8d66ce1..04e2a78 100644
+--- a/src/rdma/Operation.cpp
++++ b/src/rdma/Operation.cpp
+@@ -6,6 +6,9 @@ int pollWithCQ(ibv_cq *cq, int pollNumber, struct ibv_wc *wc) {
+   do {
+ 
+     int new_count = ibv_poll_cq(cq, 1, wc);
++#ifdef SHERMAN_STANDARD_VERBS
++    if (new_count < 0) std::abort();
++#endif
+     count += new_count;
+ 
+   } while (count < pollNumber);
+@@ -20,8 +23,12 @@ int pollWithCQ(ibv_cq *cq, int pollNumber, struct ibv_wc *wc) {
+     Debug::notifyError("Failed status %s (%d) for wr_id %d",
+                        ibv_wc_status_str(wc->status), wc->status,
+                        (int)wc->wr_id);
++#ifdef SHERMAN_STANDARD_VERBS
++    std::abort();
++#else
+     sleep(5);
+     return -1;
++#endif
+   }
+ 
+   return count;
+@@ -68,6 +75,7 @@ static inline void fillSgeWr(ibv_sge &sg, ibv_recv_wr &wr, uint64_t source,
+   wr.num_sge = 1;
+ }
+ 
++#ifndef SHERMAN_STANDARD_VERBS
+ static inline void fillSgeWr(ibv_sge &sg, ibv_exp_send_wr &wr, uint64_t source,
+                              uint64_t size, uint32_t lkey) {
+   memset(&sg, 0, sizeof(sg));
+@@ -81,6 +89,8 @@ static inline void fillSgeWr(ibv_sge &sg, ibv_exp_send_wr &wr, uint64_t source,
+   wr.num_sge = 1;
+ }
+ 
++#endif
++
+ // for UD and DC
+ bool rdmaSend(ibv_qp *qp, uint64_t source, uint64_t size, uint32_t lkey,
+               ibv_ah *ah, uint32_t remoteQPN /* remote dct_number */,
+@@ -253,6 +263,10 @@ bool rdmaFetchAndAdd(ibv_qp *qp, uint64_t source, uint64_t dest, uint64_t add,
+ bool rdmaFetchAndAddBoundary(ibv_qp *qp, uint64_t source, uint64_t dest,
+                              uint64_t add, uint32_t lkey, uint32_t remoteRKey,
+                              uint64_t boundary, bool singal, uint64_t wr_id) {
++#ifdef SHERMAN_STANDARD_VERBS
++  fprintf(stderr, "Sherman standard-verbs build does not support bounded FAA\n");
++  std::abort();
++#else
+   struct ibv_sge sg;
+   struct ibv_exp_send_wr wr;
+   struct ibv_exp_send_wr *wrBad;
+@@ -280,6 +294,7 @@ bool rdmaFetchAndAddBoundary(ibv_qp *qp, uint64_t source, uint64_t dest,
+     return false;
+   }
+   return true;
++#endif
+ }
+ 
+ 
+@@ -316,6 +331,10 @@ bool rdmaCompareAndSwap(ibv_qp *qp, uint64_t source, uint64_t dest,
+ bool rdmaCompareAndSwapMask(ibv_qp *qp, uint64_t source, uint64_t dest,
+                             uint64_t compare, uint64_t swap, uint32_t lkey,
+                             uint32_t remoteRKey, uint64_t mask, bool singal) {
++#ifdef SHERMAN_STANDARD_VERBS
++  fprintf(stderr, "Sherman standard-verbs build does not support masked CAS\n");
++  std::abort();
++#else
+   struct ibv_sge sg;
+   struct ibv_exp_send_wr wr;
+   struct ibv_exp_send_wr *wrBad;
+@@ -345,6 +364,7 @@ bool rdmaCompareAndSwapMask(ibv_qp *qp, uint64_t source, uint64_t dest,
+     return false;
+   }
+   return true;
++#endif
+ }
+ 
+ 
+diff --git a/src/rdma/Resource.cpp b/src/rdma/Resource.cpp
+index a9343f2..4e549cc 100644
+--- a/src/rdma/Resource.cpp
++++ b/src/rdma/Resource.cpp
+@@ -77,10 +77,11 @@ bool createContext(RdmaContext *context, uint8_t port, int gidIndex,
+   context->pd = pd;
+   context->lid = portAttr.lid;
+ 
+-  // check device memory support
++#ifndef SHERMAN_STANDARD_VERBS
+   if (kMaxDeviceMemorySize == 0) {
+     checkDMSupported(ctx);
+   }
++#endif
+ 
+   return true;
+ 
+@@ -139,6 +140,9 @@ ibv_mr *createMemoryRegion(uint64_t mm, uint64_t mmSize, RdmaContext *ctx) {
+ ibv_mr *createMemoryRegionOnChip(uint64_t mm, uint64_t mmSize,
+                                  RdmaContext *ctx) {
+ 
++#ifdef SHERMAN_STANDARD_VERBS
++  return createMemoryRegion(mm, mmSize, ctx);
++#else
+   /* Device memory allocation request */
+   struct ibv_exp_alloc_dm_attr dm_attr;
+   memset(&dm_attr, 0, sizeof(dm_attr));
+@@ -179,19 +183,25 @@ ibv_mr *createMemoryRegionOnChip(uint64_t mm, uint64_t mmSize,
+   free(buffer);
+ 
+   return mr;
++#endif
+ }
+ 
+ bool createQueuePair(ibv_qp **qp, ibv_qp_type mode, ibv_cq *send_cq,
+                      ibv_cq *recv_cq, RdmaContext *context,
+                      uint32_t qpsMaxDepth, uint32_t maxInlineData) {
+ 
+-  struct ibv_exp_qp_init_attr attr;
++#ifdef SHERMAN_STANDARD_VERBS
++  ibv_qp_init_attr attr;
++#else
++  ibv_exp_qp_init_attr attr;
++#endif
+   memset(&attr, 0, sizeof(attr));
+ 
+   attr.qp_type = mode;
+   attr.sq_sig_all = 0;
+   attr.send_cq = send_cq;
+   attr.recv_cq = recv_cq;
++#ifndef SHERMAN_STANDARD_VERBS
+   attr.pd = context->pd;
+ 
+   if (mode == IBV_QPT_RC) {
+@@ -201,6 +211,7 @@ bool createQueuePair(ibv_qp **qp, ibv_qp_type mode, ibv_cq *send_cq,
+   } else {
+     attr.comp_mask = IBV_EXP_QP_INIT_ATTR_PD;
+   }
++#endif
+ 
+   attr.cap.max_send_wr = qpsMaxDepth;
+   attr.cap.max_recv_wr = qpsMaxDepth;
+@@ -208,7 +219,11 @@ bool createQueuePair(ibv_qp **qp, ibv_qp_type mode, ibv_cq *send_cq,
+   attr.cap.max_recv_sge = 1;
+   attr.cap.max_inline_data = maxInlineData;
+ 
++#ifdef SHERMAN_STANDARD_VERBS
++  *qp = ibv_create_qp(context->pd, &attr);
++#else
+   *qp = ibv_exp_create_qp(context->ctx, &attr);
++#endif
+   if (!(*qp)) {
+     Debug::notifyError("Failed to create QP");
+     return false;
+@@ -225,6 +240,7 @@ bool createQueuePair(ibv_qp **qp, ibv_qp_type mode, ibv_cq *cq,
+   return createQueuePair(qp, mode, cq, cq, context, qpsMaxDepth, maxInlineData);
+ }
+ 
++#ifndef SHERMAN_STANDARD_VERBS
+ bool createDCTarget(ibv_exp_dct **dct, ibv_cq *cq, RdmaContext *context,
+                     uint32_t qpsMaxDepth, uint32_t maxInlineData) {
+ 
+@@ -262,6 +278,8 @@ bool createDCTarget(ibv_exp_dct **dct, ibv_cq *cq, RdmaContext *context,
+   return true;
+ }
+ 
++#endif
++
+ void fillAhAttr(ibv_ah_attr *attr, uint32_t remoteLid, uint8_t *remoteGid,
+                 RdmaContext *context) {
+ 
+@@ -273,8 +291,10 @@ void fillAhAttr(ibv_ah_attr *attr, uint32_t remoteLid, uint8_t *remoteGid,
+   attr->src_path_bits = 0;
+   attr->port_num = context->port;
+ 
+-  // attr->is_global = 0;
+-
++#ifdef SHERMAN_STANDARD_VERBS
++  // CloudLab uses a single local LID-routed InfiniBand fabric.
++  attr->is_global = 0;
++#else
+   // fill ah_attr with GRH
+   attr->is_global = 1;
+   memcpy(&attr->grh.dgid, remoteGid, 16);
+@@ -282,4 +302,5 @@ void fillAhAttr(ibv_ah_attr *attr, uint32_t remoteLid, uint8_t *remoteGid,
+   attr->grh.hop_limit = 1;
+   attr->grh.sgid_index = context->gidIndex;
+   attr->grh.traffic_class = 0;
++#endif
+ }
+diff --git a/src/rdma/StateTrans.cpp b/src/rdma/StateTrans.cpp
+index 5a8ab9c..b5f7c38 100644
+--- a/src/rdma/StateTrans.cpp
++++ b/src/rdma/StateTrans.cpp
+@@ -19,9 +19,11 @@ bool modifyQPtoInit(struct ibv_qp *qp, RdmaContext *context) {
+             attr.qp_access_flags = IBV_ACCESS_REMOTE_WRITE;
+             break;
+ 
++#ifndef SHERMAN_STANDARD_VERBS
+         case IBV_EXP_QPT_DC_INI:
+             Debug::notifyError("implement me:)");
+             break;
++#endif
+ 
+         default:
+             Debug::notifyError("implement me:)");
+@@ -138,6 +140,7 @@ bool modifyUDtoRTS(struct ibv_qp *qp, RdmaContext *context) {
+     return true;
+ }
+ 
++#ifndef SHERMAN_STANDARD_VERBS
+ bool modifyDCtoRTS(struct ibv_qp *qp, uint16_t remoteLid, uint8_t *remoteGid,
+                    RdmaContext *context) {
+     // assert(qp->qp_type == IBV_EXP_QPT_DC_INI);
+@@ -183,3 +186,4 @@ bool modifyDCtoRTS(struct ibv_qp *qp, uint16_t remoteLid, uint8_t *remoteGid,
+ 
+     return true;
+ }
++#endif
+diff --git a/src/rdma/Utility.cpp b/src/rdma/Utility.cpp
+index 228014f..409405b 100644
+--- a/src/rdma/Utility.cpp
++++ b/src/rdma/Utility.cpp
+@@ -34,6 +34,7 @@ void rdmaQueryQueuePair(ibv_qp *qp) {
+   }
+ }
+ 
++#ifndef SHERMAN_STANDARD_VERBS
+ void checkDMSupported(struct ibv_context *ctx) {
+   struct ibv_exp_device_attr attrs;
+ 
+@@ -53,3 +54,4 @@ void checkDMSupported(struct ibv_context *ctx) {
+     printf("The RNIC has %dKB device memory\n", kMaxDeviceMemorySize / 1024);
+   }
+ }
++#endif

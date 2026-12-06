@@ -10,6 +10,10 @@ RDMA locking implementations and experiment runner. Three lock backends (CAS, re
 
 Hardware tests require InfiniBand and libibverbs. See docs/architecture.md.
 
+## Integration draft
+
+See the [Sherman experiments](experiments/sherman/README.md) for RDMA B+ tree updates and the [figure gallery](experiments/sherman/figures/README.md) for results.
+
 ## CloudLab build toolchain
 
 The project accepts **CMake 3.16.3** (the Ubuntu 20.04 system version). It still

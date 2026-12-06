@@ -1,0 +1,87 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 413f02f..5ded8b7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -33,3 +33,12 @@ foreach (TEST ${TEST_SRC})
+     target_link_libraries(${TEST_NAME} ${LINKS_FLAGS})
+ endforeach()
+ 
++if(SHERMAN_HOT_LEAF_DIR)
++    if(NOT SHERMAN_BRIDGE_DIR OR NOT SHERMAN_BRIDGE_LIBS)
++        message(FATAL_ERROR "Set SHERMAN_BRIDGE_DIR and SHERMAN_BRIDGE_LIBS")
++    endif()
++    add_definitions(-DSHERMAN_HOT_LEAF)
++    include_directories(${SHERMAN_HOT_LEAF_DIR} ${SHERMAN_BRIDGE_DIR})
++    add_executable(sherman-hot-leaf ${SHERMAN_HOT_LEAF_DIR}/hot-leaf.cc)
++    target_link_libraries(sherman-hot-leaf ${SHERMAN_BRIDGE_LIBS} ${LINKS_FLAGS})
++endif()
+diff --git a/include/Common.h b/include/Common.h
+index 84abe83..0dd2604 100644
+--- a/include/Common.h
++++ b/include/Common.h
+@@ -38,7 +38,11 @@
+ #define RAW_RECV_CQ_COUNT 128
+ 
+ // { app thread
++#ifdef SHERMAN_HOT_LEAF
++#define MAX_APP_THREAD 1
++#else
+ #define MAX_APP_THREAD 26
++#endif
+ 
+ #define APP_MESSAGE_NR 96
+ 
+diff --git a/include/Tree.h b/include/Tree.h
+index 0b4fe8f..b0fe56f 100644
+--- a/include/Tree.h
++++ b/include/Tree.h
+@@ -39,6 +39,10 @@ struct SearchResult {
+ 
+ class InternalPage;
+ class LeafPage;
++#ifdef SHERMAN_HOT_LEAF
++struct chimera_lock;
++struct LeafUpdateTiming;
++#endif
+ class Tree {
+ 
+ public:
+@@ -61,6 +65,15 @@ public:
+ 
+   void index_cache_statistics();
+   void clear_statistics();
++#ifdef SHERMAN_HOT_LEAF
++  GlobalAddress benchmark_root();
++  GlobalAddress benchmark_find_leaf(Key key);
++  static uint64_t benchmark_native_stripe(GlobalAddress address);
++  LeafUpdateTiming benchmark_increment(GlobalAddress address, Key key,
++                                       chimera_lock *external, unsigned lock_id,
++                                       bool native_split, Value &previous,
++                                       uint64_t &switches);
++#endif
+ 
+ private:
+   DSM *dsm;
+diff --git a/src/Tree.cpp b/src/Tree.cpp
+index a0c7273..40dfcf1 100644
+--- a/src/Tree.cpp
++++ b/src/Tree.cpp
+@@ -43,6 +43,10 @@ Tree::Tree(DSM *dsm, uint16_t tree_id) : dsm(dsm), tree_id(tree_id) {
+ 
+   root_ptr_ptr = get_root_ptr_ptr();
+ 
++#ifdef SHERMAN_HOT_LEAF
++  // Fix placement: thread 0 on DSM node 0 allocates its first chunk on node 0.
++  if (dsm->getMyNodeID() != 0) return;
++#endif
+   // try to init tree and install root pointer
+   auto page_buffer = (dsm->get_rbuf(0)).get_page_buffer();
+   auto root_addr = dsm->alloc(kLeafPageSize);
+@@ -1183,3 +1187,7 @@ void Tree::clear_statistics() {
+     cache_miss[i][0] = 0;
+   }
+ }
++
++#ifdef SHERMAN_HOT_LEAF
++#include "hot-leaf.inc"
++#endif

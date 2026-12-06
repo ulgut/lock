@@ -22,6 +22,7 @@ struct Posted {
     uint64_t inline_value = 0;
 };
 std::vector<Posted> posted;
+std::vector<rdma::Completion> incoming;
 }
 namespace lock::rdma {
 struct Transport::Impl {
@@ -66,7 +67,10 @@ void Transport::compare_swap(NodeId peer, uint64_t* result, size_t offset,
                              uint64_t, uint64_t, WorkId id) {
     posted.push_back({CompletionKind::CompareSwap, peer, id, result, {}, offset});
 }
-void Transport::poll_into(std::vector<Completion>& out, int) { out.clear(); }
+void Transport::poll_into(std::vector<Completion> &out, int) {
+    out.clear();
+    out.swap(incoming);
+}
 } // namespace lock::rdma
 
 namespace lock {
@@ -316,7 +320,101 @@ struct ClientEngineTestAccess {
         auto after = state.committed({2, mc});
         require(after.size() == 1 && after[0].message.other == 0);
     }
+
+    static void test_application_lock_client() {
+        // Use a nonzero lock ID to catch accidental routing to lock zero.
+        for (auto backend : {Backend::Cas, Backend::Mu, Backend::Handoff}) {
+            posted.clear();
+            rdma::Config nc;
+            nc.self = 5;
+            rdma::Transport net(nc);
+            ClientConfig cfg;
+            cfg.self = 5;
+            cfg.replicas = {1, 2, 3};
+            cfg.backend = backend;
+            cfg.external_work = true;
+            cfg.lock_count = 3;
+            ClientEngine e(net, cfg);
+            incoming.push_back(receive(message(Kind::Ready, 1)));
+            e.start_external();
+            const auto request = e.acquire_external(2);
+            require(request.has_value());
+            require(!e.acquire_external(0).has_value());
+
+            // Admission has not granted ownership yet.
+            try {
+                e.release_external(*request);
+                require(false);
+            } catch (const std::logic_error &) {
+            }
+            if (backend == Backend::Cas) {
+                auto p = last(rdma::CompletionKind::CompareSwap);
+                require(p.peer == 3 && p.offset == rdma::kFlagOffset + 2 * sizeof(uint64_t));
+                *p.result = 0;
+                incoming.push_back(done(p));
+            } else {
+                require(posted.back().message.lock_id == 2);
+                const auto kind = backend == Backend::Mu ? Kind::Grant : Kind::Order;
+                auto grant = message(kind, 1, 2, *request);
+                grant.position = 1;
+                incoming.push_back(receive(grant));
+                if (backend == Backend::Handoff) {
+                    auto next = message(Kind::Next, 1, 2, *request);
+                    next.position = 1;
+                    next.value = 2;
+                    next.other = make_request_id(4, 1);
+                    incoming.push_back(receive(next));
+                }
+            }
+            posted.clear();
+            std::vector<LockEvent> events;
+            e.poll_external(events);
+            require(events.size() == 1 && events[0].kind == LockEvent::Kind::Acquired &&
+                    events[0].request == *request && events[0].lock == 2);
+            // External mode must not perform protected work or release on its own.
+            require(posted.empty());
+            e.stop_external();
+            e.poll_external(events);
+            require(events.empty() && posted.empty()); // Still owned; cannot shut down.
+            e.release_external(*request);
+            try {
+                e.release_external(*request);
+                require(false);
+            } catch (const std::logic_error &) {
+            }
+            if (backend == Backend::Cas) {
+                auto p = last(rdma::CompletionKind::Write);
+                require(p.peer == 3 && p.offset == rdma::kFlagOffset + 2 * sizeof(uint64_t));
+                incoming.push_back(done(p));
+            } else if (backend == Backend::Mu) {
+                require(message_kind(posted.back().message) == Kind::Release);
+                incoming.push_back(receive(message(Kind::ReleaseAck, 1, 2, *request)));
+            } else {
+                require(posted.size() == 2 && posted[0].peer == 4 &&
+                        message_kind(posted[0].message) == Kind::Handoff);
+                e.poll_external(events);
+                require(events.size() == 1 && events[0].kind == LockEvent::Kind::Released);
+                // The application can observe release before protocol retirement.
+                require(!e.stop_sent_);
+                auto ack = message(Kind::ReleaseAck, 1, 2, *request);
+                ack.position = 1;
+                incoming.push_back(done(last(rdma::CompletionKind::Write)));
+                incoming.push_back(receive(ack));
+            }
+            e.poll_external(events);
+            if (backend != Backend::Handoff)
+                require(events.size() == 1 && events[0].kind == LockEvent::Kind::Released &&
+                        events[0].request == *request);
+            else
+                require(events.empty());
+            require(message_kind(posted.back().message) == Kind::Stop);
+            incoming.push_back(receive(message(Kind::Stop, 1)));
+            e.poll_external(events);
+            require(e.external_stopped());
+        }
+    }
     static void run() {
+        test_application_lock_client();
         test_empty_sections();
         test_retirement_gc();
         test_inline_marker_backpressure();

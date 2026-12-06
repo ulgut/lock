@@ -73,7 +73,7 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
     if node.role == "replica" and case["backend"] == "mu":
         common.append(arg("mu-inflight-window", suite.get("mu_inflight_window", 512)))
     if case["backend"] == "handoff":
-        common.append(arg("handoff-gc", int(suite.get("handoff_gc", False))))
+        common.append(arg("handoff-gc", case["handoff_gc"]))
     if node.role == "client" and case["backend"] == "handoff":
         common.append(arg("handoff-peer-read",
                           int(suite.get("handoff_peer_read", False))))
@@ -103,10 +103,8 @@ def start_node(remote: Remote, node, remote_dir: str,
                run_name: str, argv: list[str]) -> None:
     folder = f"{remote_dir}/runs/{run_name}"
     cmd = shlex.join(argv)
-    script = (f"mkdir -p {shlex.quote(folder)} && cd {shlex.quote(remote_dir)} && "
-              f"nohup {cmd} > {shlex.quote(folder + '/node.log')} 2>&1 < /dev/null &")
-    # Keep PID and background job in the same remote shell; do not rely on ssh job control.
-    launch = (f"mkdir -p {shlex.quote(folder)}; cd {shlex.quote(remote_dir)}; "
+    # Keep PID and background job in the same shell, but stop on setup errors.
+    launch = (f"mkdir -p {shlex.quote(folder)} && cd {shlex.quote(remote_dir)} || exit; "
               f"nohup {cmd} > {shlex.quote(folder + '/node.log')} 2>&1 < /dev/null "
               f"& echo $! > {shlex.quote(folder + '/pid')}")
     remote.command(node, launch)
@@ -179,8 +177,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                         suite["watchdog_seconds"])
             wait_for(remote, tuple(topo.by_id(n) for n in topo.clients),
                      folder, "RESULT ", duration)
-        if not smoke:
-            # Fetch all eight logs concurrently; serial SSH calls dominate short trials.
+            # Fetch logs concurrently; serial SSH calls dominate short trials.
             with ThreadPoolExecutor(max_workers=len(topo.nodes)) as pool:
                 logs = dict(zip(
                     (n.id for n in topo.nodes),
@@ -203,8 +200,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     record.get("outstanding_per_worker") != case["outstanding"] or
                     record.get("locks") != case["locks"] or
                     record.get("critical_section_ops") != case["critical_section_ops"] or
-                    record.get("handoff_gc") != int(case["backend"] == "handoff" and
-                                                     suite.get("handoff_gc", False))):
+                    record.get("handoff_gc") != case["handoff_gc"]):
                     raise ValueError(f"invalid result identity from node {node_id}")
                 if record.get("measurement_seconds", 0) <= 0:
                     raise ValueError(f"invalid measurement duration from node {node_id}")
@@ -306,9 +302,6 @@ def main() -> int:
     if args.critical_section_ops is not None:
         suite["critical_section_ops"] = args.critical_section_ops
     suite.setdefault("critical_section_ops", 1)
-    if not args.smoke:
-        # Validate the workload before any remote deployment.
-        next(cases(suite), None)
     if args.profile_leader:
         suite["profile_leader"] = True
     for key, maximum, default in (("replication_batch", 16, 8),
@@ -353,6 +346,12 @@ def main() -> int:
         raise ValueError("suite replica count does not match topology")
     if not 1 <= suite.get("mu_lanes", 1) <= 8:
         raise ValueError("mu_lanes must be 1..8")
+    # Materialize all cases before deployment, not just the first combination.
+    all_cases = [{}] if args.smoke else list(cases(suite))
+    if args.only_backend and not args.smoke:
+        all_cases = [case for case in all_cases if case["backend"] == args.only_backend]
+    if args.max_trials:
+        all_cases = all_cases[:args.max_trials]
     commit = sha()
     remote_dir = args.remote_dir or f"/tmp/lock-{commit[:12]}"
     if not remote_dir.startswith("/tmp/lock-"):
@@ -379,11 +378,6 @@ def main() -> int:
                    f"&& cmake --build build -j 4")
             remote.command(node, cmd)
         remote.parallel(topo.nodes, build)
-    all_cases = [{}] if args.smoke else list(cases(suite))
-    if args.only_backend and not args.smoke:
-        all_cases = [c for c in all_cases if c["backend"] == args.only_backend]
-    if args.max_trials:
-        all_cases = all_cases[:args.max_trials]
     print(f"PLAN trials={len(all_cases)} warmup={suite['warmup_seconds']}s "
           f"measurement={suite['duration_seconds']}s repetitions={suite['repetitions']}",
           flush=True)

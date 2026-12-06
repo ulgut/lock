@@ -46,7 +46,7 @@ class Topology:
                 raise ValueError(f"bad role: {n.role}")
         replicas = tuple(doc["replicas"])
         clients = tuple(doc["clients"])
-        if len(replicas) not in (3, 5) or len(replicas) % 2 == 0:
+        if len(replicas) not in (3, 5):
             raise ValueError("exactly 3 or 5 replicas required")
         if set(replicas).intersection(clients) or set(replicas + clients) != set(ids):
             raise ValueError("replicas/clients must partition the nodes")

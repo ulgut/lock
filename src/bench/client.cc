@@ -1,13 +1,13 @@
 #include "lock/bench/client.h"
-#include <algorithm>
-#include <atomic>
-#include "lock/locks/replicated_log.h"
 #include "lock/locks/handoff_layout.h"
 #include "lock/locks/lane_layout.h"
+#include "lock/locks/replicated_log.h"
 #include "lock/locks/retirement_gc.h"
-#include <cstddef>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -18,20 +18,19 @@ uint64_t nanos(std::chrono::steady_clock::duration d) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
 }
 } // namespace
-ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
-    : net_(net), cfg_(std::move(cfg)),
-      ops_(cfg_.outstanding * cfg_.workers) {
-    if (cfg_.workers < 1 || cfg_.workers > 16 ||
-        cfg_.outstanding * cfg_.workers > 512)
+ClientEngine::ClientEngine(rdma::Transport &net, ClientConfig cfg)
+    : net_(net), cfg_(std::move(cfg)), ops_(cfg_.outstanding * cfg_.workers) {
+    if (cfg_.workers < 1 || cfg_.workers > 16 || cfg_.outstanding * cfg_.workers > 512)
         throw std::invalid_argument("workers * outstanding must be 1..512");
     if (cfg_.critical_section_ops > 1)
         throw std::invalid_argument("critical-section-ops must be 0 or 1");
-    if (cfg_.critical_section_ops == 0) empty_sections_.reserve(ops_.size());
+    if (cfg_.critical_section_ops == 0)
+        empty_sections_.reserve(ops_.size());
     pickers_.reserve(cfg_.workers);
     for (size_t worker = 0; worker < cfg_.workers; ++worker) {
         pickers_.emplace_back(cfg_.lock_count, cfg_.distribution,
-            cfg_.seed ^ (static_cast<uint64_t>(cfg_.self) << 32) ^
-            (worker * 0x9e3779b97f4a7c15ULL));
+                              cfg_.seed ^ (static_cast<uint64_t>(cfg_.self) << 32) ^
+                                  (worker * 0x9e3779b97f4a7c15ULL));
     }
     if (cfg_.replicas.size() != 3 && cfg_.replicas.size() != 5)
         throw std::invalid_argument("three or five replicas required");
@@ -47,18 +46,17 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
             net_.memory_bytes() < rdma::kScratchOffset + 16ULL * 1024 * 1024)
             throw std::invalid_argument("peer READ requires the handoff client layout");
     }
-    for (auto& op : ops_) {
-        op.cas_result = static_cast<uint64_t*>(net_.allocate(sizeof(uint64_t), 8));
-        op.data_value = static_cast<uint64_t*>(net_.allocate(sizeof(uint64_t), 8));
-        op.release_zero = static_cast<uint64_t*>(net_.allocate(sizeof(uint64_t), 8));
+    for (auto &op : ops_) {
+        op.cas_result = static_cast<uint64_t *>(net_.allocate(sizeof(uint64_t), 8));
+        op.data_value = static_cast<uint64_t *>(net_.allocate(sizeof(uint64_t), 8));
+        op.release_zero = static_cast<uint64_t *>(net_.allocate(sizeof(uint64_t), 8));
         *op.release_zero = 0;
         if (cfg_.handoff_peer_read)
-            op.read_result = static_cast<uint64_t*>(net_.allocate(sizeof(uint64_t), 8));
+            op.read_result = static_cast<uint64_t *>(net_.allocate(sizeof(uint64_t), 8));
     }
     if (cfg_.backend == Backend::Handoff) {
         // Retain the existing marker WR budget; only remove buffer ownership.
-        marker_credit_ = std::max<size_t>(
-            128, std::min<size_t>(512, ops_.size() * 2));
+        marker_credit_ = std::max<size_t>(128, std::min<size_t>(512, ops_.size() * 2));
     }
 }
 WorkId ClientEngine::track(size_t slot, Purpose purpose) {
@@ -69,42 +67,51 @@ WorkId ClientEngine::track(size_t slot, Purpose purpose) {
     return id;
 }
 void ClientEngine::post_cas(size_t slot) {
-    auto& op = ops_[slot];
+    auto &op = ops_[slot];
     op.phase = Phase::WaitCas;
     NodeId owner = cfg_.replicas[op.lock % cfg_.replicas.size()];
-    net_.compare_swap(owner, op.cas_result,
-                      rdma::kFlagOffset + op.lock * sizeof(uint64_t),
-                      0, 1, track(slot, Purpose::AcquireCas));
+    net_.compare_swap(owner, op.cas_result, rdma::kFlagOffset + op.lock * sizeof(uint64_t), 0, 1,
+                      track(slot, Purpose::AcquireCas));
 }
 void ClientEngine::submit(size_t slot) {
-    auto& op = ops_.at(slot);
+    submit(slot, pickers_.at(slot / cfg_.outstanding).next());
+}
+void ClientEngine::submit(size_t slot, LockId lock) {
+    auto &op = ops_.at(slot);
     if (op.phase != Phase::Idle || op.read_pending)
         throw std::logic_error("slot not idle or READ still in flight");
     ++op.generation;
     op.request = make_request_id(cfg_.self, next_sequence_++);
-    op.lock = pickers_.at(slot / cfg_.outstanding).next();
+    op.lock = lock;
     op.begun = Clock::now();
-    op.ordered = false; op.started = false;
-    op.predecessor = 0; op.successor = 0;
-    op.position = 0; op.successor_position = 0; op.log_slot = 0;
+    op.ordered = false;
+    op.started = false;
+    op.predecessor = 0;
+    op.successor = 0;
+    op.position = 0;
+    op.successor_position = 0;
+    op.log_slot = 0;
     requests_.emplace(op.request, slot);
     if (cfg_.backend == Backend::Cas) {
         post_cas(slot);
     } else if (cfg_.backend == Backend::Mu) {
         op.phase = Phase::WaitGrant;
-        net_.send(cfg_.replicas.front(),
-                  message(Kind::Acquire, cfg_.self, op.lock, op.request),
-                  0, true, lock_lane(op.lock, cfg_.mu_lanes));
+        net_.send(cfg_.replicas.front(), message(Kind::Acquire, cfg_.self, op.lock, op.request), 0,
+                  true, lock_lane(op.lock, cfg_.mu_lanes));
     } else {
         op.phase = Phase::WaitOrder;
-        net_.send(cfg_.replicas.front(),
-                  message(Kind::Acquire, cfg_.self, op.lock, op.request),
-                  0, true, lock_lane(op.lock, cfg_.mu_lanes));
+        net_.send(cfg_.replicas.front(), message(Kind::Acquire, cfg_.self, op.lock, op.request), 0,
+                  true, lock_lane(op.lock, cfg_.mu_lanes));
     }
 }
 void ClientEngine::begin_critical_section(size_t slot) {
-    auto& op = ops_[slot];
+    auto &op = ops_[slot];
     op.acquired = Clock::now();
+    if (cfg_.external_work) {
+        op.phase = Phase::ExternalCriticalSection;
+        external_events_.push_back({LockEvent::Kind::Acquired, op.request, op.lock});
+        return;
+    }
     if (cfg_.critical_section_ops == 0) {
         op.phase = Phase::EmptyCriticalSection;
         empty_sections_.push_back(slot);
@@ -113,8 +120,7 @@ void ClientEngine::begin_critical_section(size_t slot) {
     op.phase = Phase::Writing;
     *op.data_value = op.request;
     net_.write(cfg_.replicas.front(), op.data_value, sizeof(uint64_t),
-               rdma::kDataOffset + op.lock * sizeof(uint64_t),
-               track(slot, Purpose::DataWrite));
+               rdma::kDataOffset + op.lock * sizeof(uint64_t), track(slot, Purpose::DataWrite));
 }
 void ClientEngine::finish_empty_sections() {
     // Run before handling the next network event or submitting more work.
@@ -131,8 +137,9 @@ void ClientEngine::finish_empty_sections() {
     empty_sections_.clear();
 }
 void ClientEngine::release(size_t slot) {
-    auto& op = ops_[slot];
-    if (op.phase != Phase::Writing && op.phase != Phase::EmptyCriticalSection)
+    auto &op = ops_[slot];
+    if (op.phase != Phase::Writing && op.phase != Phase::EmptyCriticalSection &&
+        op.phase != Phase::ExternalCriticalSection)
         throw std::runtime_error("release before critical section completion");
     op.phase = Phase::WaitRelease;
     if (cfg_.backend == Backend::Handoff) {
@@ -140,22 +147,20 @@ void ClientEngine::release(size_t slot) {
         // Publish before
         // either the leader marker or HANDOFF, even if marker posting stalls.
         if (cfg_.handoff_peer_read) {
-            auto* word = static_cast<uint64_t*>(net_.at(
-                peer_completion_offset(op.request), sizeof(uint64_t)));
+            auto *word = static_cast<uint64_t *>(
+                net_.at(peer_completion_offset(op.request), sizeof(uint64_t)));
             std::atomic_ref<uint64_t>(*word).store(op.request, std::memory_order_release);
         }
         publish_retirement(slot);
     } else if (cfg_.backend == Backend::Mu) {
-        net_.send(cfg_.replicas.front(),
-                  message(Kind::Release, cfg_.self, op.lock, op.request),
-                  0, true, lock_lane(op.lock, cfg_.mu_lanes));
+        net_.send(cfg_.replicas.front(), message(Kind::Release, cfg_.self, op.lock, op.request), 0,
+                  true, lock_lane(op.lock, cfg_.mu_lanes));
     } else {
         NodeId owner = cfg_.replicas[op.lock % cfg_.replicas.size()];
         op.phase = Phase::WaitCasRelease;
         size_t offset = rdma::kFlagOffset + op.lock * sizeof(uint64_t);
         if (cfg_.cas_release_guarded) {
-            net_.compare_swap(owner, op.cas_result, offset, 1, 0,
-                              track(slot, Purpose::ReleaseCas));
+            net_.compare_swap(owner, op.cas_result, offset, 1, 0, track(slot, Purpose::ReleaseCas));
         } else {
             net_.write(owner, op.release_zero, sizeof(uint64_t), offset,
                        track(slot, Purpose::ReleaseWrite));
@@ -163,9 +168,11 @@ void ClientEngine::release(size_t slot) {
     }
 }
 void ClientEngine::complete(size_t slot) {
-    auto& op = ops_[slot];
+    auto &op = ops_[slot];
     auto now = Clock::now();
-    if (op.begun >= measurement_begin_ && now <= measurement_end_) {
+    if (cfg_.external_work) {
+        external_events_.push_back({LockEvent::Kind::Released, op.request, op.lock});
+    } else if (op.begun >= measurement_begin_ && now <= measurement_end_) {
         latency_samples_.record(nanos(op.acquired - op.begun), nanos(now - op.begun));
         ++completed_;
     }
@@ -173,8 +180,9 @@ void ClientEngine::complete(size_t slot) {
     op.phase = Phase::Idle;
 }
 
-void ClientEngine::deliver_handoff(RequestId predecessor, const Retired& record) {
-    if (!record.successor) return;
+void ClientEngine::deliver_handoff(RequestId predecessor, const Retired &record) {
+    if (!record.successor)
+        return;
     Message m = message(Kind::Handoff, cfg_.self, record.lock, record.successor);
     m.other = predecessor;
     m.position = record.successor_position;
@@ -191,7 +199,7 @@ void ClientEngine::deliver_handoff(RequestId predecessor, const Retired& record)
     }
 }
 void ClientEngine::publish_retirement(size_t slot) {
-    auto& op = ops_.at(slot);
+    auto &op = ops_.at(slot);
     if (!op.ordered || op.phase != Phase::WaitRelease)
         throw std::runtime_error("release before ordered, quiesced ownership");
     // Inline data needs no registered buffer, but the WR must still fit
@@ -211,21 +219,23 @@ void ClientEngine::publish_retirement(size_t slot) {
     }
     if (record.successor) {
         deliver_handoff(op.request, record);
-        if (cfg_.handoff_gc) ++gc_next_reclaimed_;
+        if (cfg_.handoff_gc)
+            ++gc_next_reclaimed_;
     }
-    const size_t remote_offset = handoff_marker_offset(
-        net_.remote_memory_bytes(cfg_.replicas.front()), op.log_slot);
+    const size_t remote_offset =
+        handoff_marker_offset(net_.remote_memory_bytes(cfg_.replicas.front()), op.log_slot);
     const WorkId work = kMarkerTokenBase + markers_posted_ + 1;
     if (!net_.write_inline(cfg_.replicas.front(), op.request, remote_offset, work))
         throw std::runtime_error("marker WRITE must be signaled");
     ++markers_posted_;
     complete(slot); // Local release is not blocked on marker completion.
 }
-void ClientEngine::handle_order(const rdma::Completion& c) {
-    const Message& m = c.message;
+void ClientEngine::handle_order(const rdma::Completion &c) {
+    const Message &m = c.message;
     auto it = requests_.find(m.request);
-    if (it == requests_.end()) throw std::runtime_error("ORDER for unknown request");
-    auto& op = ops_.at(it->second);
+    if (it == requests_.end())
+        throw std::runtime_error("ORDER for unknown request");
+    auto &op = ops_.at(it->second);
     if (op.phase != Phase::WaitOrder || op.ordered || op.lock != m.lock_id)
         throw std::runtime_error("invalid ORDER");
     op.ordered = true;
@@ -237,7 +247,8 @@ void ClientEngine::handle_order(const rdma::Completion& c) {
         early_next_.erase(found);
         rdma::Completion saved{};
         saved.kind = rdma::CompletionKind::Receive;
-        saved.peer = cfg_.replicas.front(); saved.message = earlier;
+        saved.peer = cfg_.replicas.front();
+        saved.message = earlier;
         handle_next(saved);
     }
     if (auto found = early_start_.find(m.request); found != early_start_.end()) {
@@ -245,15 +256,15 @@ void ClientEngine::handle_order(const rdma::Completion& c) {
         early_start_.erase(found);
         rdma::Completion saved{};
         saved.kind = rdma::CompletionKind::Receive;
-        saved.peer = cfg_.replicas.front(); saved.message = earlier;
+        saved.peer = cfg_.replicas.front();
+        saved.message = earlier;
         handle_activation(saved);
     } else if (op.predecessor == 0) {
         // A committed predecessor-free ORDER acts as the start signal.
         rdma::Completion synthetic{};
         synthetic.kind = rdma::CompletionKind::Receive;
         synthetic.peer = cfg_.replicas.front();
-        synthetic.message = message(Kind::Start, cfg_.replicas.front(),
-                                    op.lock, op.request);
+        synthetic.message = message(Kind::Start, cfg_.replicas.front(), op.lock, op.request);
         synthetic.message.position = op.position;
         handle_activation(synthetic);
     }
@@ -262,21 +273,22 @@ void ClientEngine::handle_order(const rdma::Completion& c) {
         early_handoff_.erase(found);
         rdma::Completion saved{};
         saved.kind = rdma::CompletionKind::Receive;
-        saved.peer = earlier.sender; saved.message = earlier;
+        saved.peer = earlier.sender;
+        saved.message = earlier;
         handle_activation(saved);
     }
     if (cfg_.handoff_peer_read && !op.started && op.predecessor)
         try_predecessor_read(it->second);
 }
 void ClientEngine::activate(size_t slot) {
-    auto& op = ops_.at(slot);
+    auto &op = ops_.at(slot);
     if (!op.ordered || op.started || op.phase != Phase::WaitOrder)
         throw std::runtime_error("invalid activation state");
     op.started = true;
     begin_critical_section(slot);
 }
 void ClientEngine::try_predecessor_read(size_t slot) {
-    auto& op = ops_.at(slot);
+    auto &op = ops_.at(slot);
     if (!op.ordered || op.started || !op.predecessor || op.read_pending)
         throw std::runtime_error("invalid predecessor READ state");
     const NodeId peer = request_node(op.predecessor);
@@ -294,9 +306,8 @@ void ClientEngine::try_predecessor_read(size_t slot) {
     const size_t offset = peer_completion_offset(op.predecessor);
     if (peer == cfg_.self) {
         ++local_probes_;
-        auto* word = static_cast<uint64_t*>(net_.at(offset, sizeof(uint64_t)));
-        observe_predecessor(slot, std::atomic_ref<uint64_t>(*word).load(
-            std::memory_order_acquire));
+        auto *word = static_cast<uint64_t *>(net_.at(offset, sizeof(uint64_t)));
+        observe_predecessor(slot, std::atomic_ref<uint64_t>(*word).load(std::memory_order_acquire));
         return;
     }
     ++read_attempts_;
@@ -306,18 +317,19 @@ void ClientEngine::try_predecessor_read(size_t slot) {
     net_.read_word(peer, op.read_result, offset, track(slot, Purpose::PredecessorRead));
 }
 void ClientEngine::observe_predecessor(size_t slot, uint64_t value) {
-    auto& op = ops_.at(slot);
+    auto &op = ops_.at(slot);
     if (!peer_completion_matches(op.predecessor, value)) {
         ++read_misses_;
         return;
     }
-    if (op.started) return; // HANDOFF already won; no second protected WRITE.
+    if (op.started)
+        return; // HANDOFF already won; no second protected WRITE.
     read_receipts_.expect(op.request, op.lock, op.predecessor, op.position);
     ++activation_by_read_;
     activate(slot);
 }
-void ClientEngine::handle_activation(const rdma::Completion& c) {
-    const Message& m = c.message;
+void ClientEngine::handle_activation(const rdma::Completion &c) {
+    const Message &m = c.message;
     // Match against the exact committed proof even after B's slot is reused.
     if (cfg_.handoff_peer_read && message_kind(m) == Kind::Handoff &&
         read_receipts_.consume(c.peer, m)) {
@@ -326,15 +338,16 @@ void ClientEngine::handle_activation(const rdma::Completion& c) {
         return;
     }
     auto it = requests_.find(m.request);
-    if (it == requests_.end()) throw std::runtime_error("activation for unknown request");
-    auto& op = ops_.at(it->second);
+    if (it == requests_.end())
+        throw std::runtime_error("activation for unknown request");
+    auto &op = ops_.at(it->second);
     if (op.lock != m.lock_id)
         throw std::runtime_error("activation lock mismatch");
     const Kind kind = message_kind(m);
     if (kind != Kind::Start && kind != Kind::Handoff)
         throw std::runtime_error("invalid activation kind");
     if (!op.ordered) {
-        auto& pending = kind == Kind::Start ? early_start_ : early_handoff_;
+        auto &pending = kind == Kind::Start ? early_start_ : early_handoff_;
         if (!pending.emplace(m.request, m).second)
             throw std::runtime_error("duplicate early activation");
         return;
@@ -345,22 +358,22 @@ void ClientEngine::handle_activation(const rdma::Completion& c) {
         if (c.peer != cfg_.replicas.front() || op.predecessor != 0)
             throw std::runtime_error("unauthorized START");
     } else {
-        if (!op.predecessor || m.other != op.predecessor ||
-            c.peer != request_node(op.predecessor))
+        if (!op.predecessor || m.other != op.predecessor || c.peer != request_node(op.predecessor))
             throw std::runtime_error("unauthorized HANDOFF");
         ++handoffs_received_;
         ++activation_by_handoff_;
     }
     activate(it->second);
 }
-void ClientEngine::handle_next(const rdma::Completion& c) {
-    const Message& m = c.message;
-    if (c.peer != cfg_.replicas.front() || message_kind(m) != Kind::Next ||
-        !m.other || m.request == m.other || m.value != m.position + 1)
+void ClientEngine::handle_next(const rdma::Completion &c) {
+    const Message &m = c.message;
+    if (c.peer != cfg_.replicas.front() || message_kind(m) != Kind::Next || !m.other ||
+        m.request == m.other || m.value != m.position + 1)
         throw std::runtime_error("invalid NEXT");
     if (auto it = requests_.find(m.request); it != requests_.end()) {
-        auto& op = ops_.at(it->second);
-        if (op.lock != m.lock_id) throw std::runtime_error("NEXT lock mismatch");
+        auto &op = ops_.at(it->second);
+        if (op.lock != m.lock_id)
+            throw std::runtime_error("NEXT lock mismatch");
         if (!op.ordered) {
             if (!early_next_.emplace(m.request, m).second)
                 throw std::runtime_error("duplicate early NEXT");
@@ -375,8 +388,7 @@ void ClientEngine::handle_next(const rdma::Completion& c) {
     auto it = retired_.find(m.request);
     if (it == retired_.end())
         throw std::runtime_error("NEXT after acknowledged retirement");
-    if (it->second.lock != m.lock_id ||
-        it->second.position != m.position || it->second.successor)
+    if (it->second.lock != m.lock_id || it->second.position != m.position || it->second.successor)
         throw std::runtime_error("invalid late NEXT");
     it->second.successor = m.other;
     it->second.successor_position = m.value;
@@ -388,8 +400,9 @@ void ClientEngine::handle_next(const rdma::Completion& c) {
     }
 }
 
-void ClientEngine::handle(const rdma::Completion& c) {
-    if (c.kind == rdma::CompletionKind::Send) return;
+void ClientEngine::handle(const rdma::Completion &c) {
+    if (c.kind == rdma::CompletionKind::Send)
+        return;
     if (c.kind == rdma::CompletionKind::Receive) {
         if (c.message.sender != c.peer)
             throw std::runtime_error("message sender mismatch");
@@ -400,15 +413,15 @@ void ClientEngine::handle(const rdma::Completion& c) {
                 if (c.lane != 0)
                     throw std::runtime_error("barrier reply arrived on data lane");
             } else if (kind == Kind::RetirementGc) {
-                if (!cfg_.handoff_gc || c.lane >= cfg_.mu_lanes ||
-                    c.message.lane != c.lane)
+                if (!cfg_.handoff_gc || c.lane >= cfg_.mu_lanes || c.message.lane != c.lane)
                     throw std::runtime_error("GC on wrong client lane");
             } else if (cfg_.backend != Backend::Cas &&
                        c.lane != lock_lane(c.message.lock_id, cfg_.mu_lanes)) {
                 throw std::runtime_error("leader reply arrived on wrong client lane");
             }
         }
-        if (kind == Kind::Ready) return;
+        if (kind == Kind::Ready)
+            return;
         if (kind == Kind::Stop) {
             if (c.peer != cfg_.replicas.front() || !stop_sent_ || server_stopped_)
                 throw std::runtime_error("invalid shutdown barrier");
@@ -422,9 +435,18 @@ void ClientEngine::handle(const rdma::Completion& c) {
             }
             if (c.peer != cfg_.replicas.front())
                 throw std::runtime_error("handoff control from non-leader");
-            if (kind == Kind::Order) { handle_order(c); return; }
-            if (kind == Kind::Start) { handle_activation(c); return; }
-            if (kind == Kind::Next) { handle_next(c); return; }
+            if (kind == Kind::Order) {
+                handle_order(c);
+                return;
+            }
+            if (kind == Kind::Start) {
+                handle_activation(c);
+                return;
+            }
+            if (kind == Kind::Next) {
+                handle_next(c);
+                return;
+            }
             if (kind == Kind::RetirementGc && cfg_.handoff_gc) {
                 const auto ids = decode_retirement_gc(c.message, cfg_.self, c.lane);
                 // Validate all IDs before erasing any record.
@@ -434,7 +456,8 @@ void ClientEngine::handle(const rdma::Completion& c) {
                         lock_lane(it->second.lock, cfg_.mu_lanes) != c.lane)
                         throw std::runtime_error("GC for unknown or wrong-lane retirement");
                 }
-                for (size_t i = 0; i < c.message.flags; ++i) retired_.erase(ids[i]);
+                for (size_t i = 0; i < c.message.flags; ++i)
+                    retired_.erase(ids[i]);
                 gc_ack_records_ += c.message.flags;
                 ++gc_ack_messages_;
                 return;
@@ -454,9 +477,10 @@ void ClientEngine::handle(const rdma::Completion& c) {
         if (c.peer != cfg_.replicas.front())
             throw std::runtime_error("unexpected server message");
         auto it = requests_.find(c.message.request);
-        if (it == requests_.end()) throw std::runtime_error("unknown request response");
+        if (it == requests_.end())
+            throw std::runtime_error("unknown request response");
         auto slot = it->second;
-        auto& op = ops_[slot];
+        auto &op = ops_[slot];
         if (op.lock != c.message.lock_id)
             throw std::runtime_error("lock ID mismatch");
         if (kind == Kind::Grant && op.phase == Phase::WaitGrant)
@@ -468,9 +492,9 @@ void ClientEngine::handle(const rdma::Completion& c) {
         return;
     }
     if (c.work_id >= kMarkerTokenBase) {
-        if (cfg_.backend != Backend::Handoff ||
-            c.kind != rdma::CompletionKind::Write || c.peer != cfg_.replicas.front() ||
-            markers_drained() || c.work_id != kMarkerTokenBase + markers_completed_ + 1)
+        if (cfg_.backend != Backend::Handoff || c.kind != rdma::CompletionKind::Write ||
+            c.peer != cfg_.replicas.front() || markers_drained() ||
+            c.work_id != kMarkerTokenBase + markers_completed_ + 1)
             throw std::runtime_error("invalid inline marker completion");
         ++markers_completed_;
         if (!deferred_marker_slots_.empty()) {
@@ -481,18 +505,18 @@ void ClientEngine::handle(const rdma::Completion& c) {
         return;
     }
     auto it = awaited_.find(c.work_id);
-    if (it == awaited_.end()) throw std::runtime_error("unknown local completion");
+    if (it == awaited_.end())
+        throw std::runtime_error("unknown local completion");
     Awaited wait = it->second;
     awaited_.erase(it);
-    auto& op = ops_.at(wait.slot);
+    auto &op = ops_.at(wait.slot);
     if (op.generation != wait.generation)
         throw std::runtime_error("stale completion generation");
     switch (wait.purpose) {
     case Purpose::PredecessorRead: {
         const NodeId peer = request_node(op.predecessor);
-        if (c.kind != rdma::CompletionKind::Read || c.peer != peer ||
-            peer >= peer_reads_.size() || !op.read_pending ||
-            !peer_reads_[peer] || !reads_inflight_)
+        if (c.kind != rdma::CompletionKind::Read || c.peer != peer || peer >= peer_reads_.size() ||
+            !op.read_pending || !peer_reads_[peer] || !reads_inflight_)
             throw std::runtime_error("invalid predecessor READ completion");
         op.read_pending = false;
         --peer_reads_[peer];
@@ -503,12 +527,14 @@ void ClientEngine::handle(const rdma::Completion& c) {
         break;
     }
     case Purpose::AcquireCas:
-        if (c.kind != rdma::CompletionKind::CompareSwap ||
-            op.phase != Phase::WaitCas)
+        if (c.kind != rdma::CompletionKind::CompareSwap || op.phase != Phase::WaitCas)
             throw std::runtime_error("invalid acquire CAS completion");
-        if (*op.cas_result == 0) begin_critical_section(wait.slot);
-        else if (*op.cas_result == 1) post_cas(wait.slot);
-        else throw std::runtime_error("CAS returned invalid lock value");
+        if (*op.cas_result == 0)
+            begin_critical_section(wait.slot);
+        else if (*op.cas_result == 1)
+            post_cas(wait.slot);
+        else
+            throw std::runtime_error("CAS returned invalid lock value");
         break;
     case Purpose::DataWrite:
         if (c.kind != rdma::CompletionKind::Write || op.phase != Phase::Writing)
@@ -516,8 +542,8 @@ void ClientEngine::handle(const rdma::Completion& c) {
         release(wait.slot);
         break;
     case Purpose::ReleaseCas:
-        if (c.kind != rdma::CompletionKind::CompareSwap ||
-            op.phase != Phase::WaitCasRelease || *op.cas_result != 1)
+        if (c.kind != rdma::CompletionKind::CompareSwap || op.phase != Phase::WaitCasRelease ||
+            *op.cas_result != 1)
             throw std::runtime_error("invalid release CAS completion");
         complete(wait.slot);
         break;
@@ -528,78 +554,157 @@ void ClientEngine::handle(const rdma::Completion& c) {
         break;
     }
 }
-void ClientEngine::run() {
-    latency_samples_.prepare(LatencySamples::capacity_for(
-        cfg_.duration_seconds, cfg_.latency_sample_capacity));
+void ClientEngine::start_barrier(std::vector<rdma::Completion> &completions) {
     const NodeId leader = cfg_.replicas.front();
     net_.send(leader, message(Kind::Ready, cfg_.self));
     auto barrier_deadline = Clock::now() + std::chrono::seconds(cfg_.watchdog_seconds);
     bool barrier = false;
-    std::vector<rdma::Completion> completions;
-    completions.reserve(64);
     while (!barrier && Clock::now() < barrier_deadline) {
         net_.poll_into(completions);
-        for (const auto& e : completions) {
+        for (const auto &e : completions) {
             if (e.kind == rdma::CompletionKind::Receive) {
-                if (e.peer != leader || e.message.sender != leader ||
+                if (e.peer != leader || e.message.sender != leader || e.lane != 0 ||
                     message_kind(e.message) != Kind::Ready)
                     throw std::runtime_error("invalid start barrier");
                 barrier = true;
             }
         }
     }
-    if (!barrier) throw std::runtime_error("client start barrier timeout");
+    if (!barrier)
+        throw std::runtime_error("client start barrier timeout");
+}
+
+void ClientEngine::stop_if_drained() {
+    const bool requests_drained = requests_.empty() && empty_sections_.empty();
+    const bool retirement_drained =
+        markers_drained() && deferred_marker_slots_.empty() && retired_.empty();
+    const bool completions_drained = awaited_.empty() && read_receipts_.empty();
+    if (stop_sent_ || !requests_drained || !retirement_drained || !completions_drained) {
+        return;
+    }
+
+    // Keep the registered region alive until the all-client barrier.
+    net_.send(cfg_.replicas.front(), message(Kind::Stop, cfg_.self));
+    stop_sent_ = true;
+}
+
+void ClientEngine::start_external() {
+    if (!cfg_.external_work || external_ready_)
+        throw std::logic_error("invalid external start");
+    external_events_.reserve(ops_.size() * 2);
+    external_completions_.reserve(64);
+    start_barrier(external_completions_);
+    external_ready_ = true;
+}
+
+std::optional<RequestId> ClientEngine::acquire_external(LockId lock) {
+    if (!external_ready_ || external_stopping_) {
+        throw std::logic_error("external client is not accepting acquisitions");
+    }
+    if (lock >= cfg_.lock_count) {
+        throw std::out_of_range("external lock ID out of range");
+    }
+    // Apply backpressure if the caller is not consuming events or if delayed
+    // retirement is keeping too many handoff records live.
+    const bool events_backed_up = external_events_.size() >= ops_.size() * 2;
+    const bool retirement_backed_up =
+        cfg_.handoff_gc && retired_.size() + requests_.size() >= kGcRetainedLimit;
+    if (events_backed_up || retirement_backed_up) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < ops_.size(); ++i) {
+        if (ops_[i].phase == Phase::Idle && !ops_[i].read_pending) {
+            submit(i, lock);
+            return ops_[i].request;
+        }
+    }
+    return std::nullopt;
+}
+
+void ClientEngine::release_external(RequestId request) {
+    if (!external_ready_)
+        throw std::logic_error("external client has not started");
+    const auto it = requests_.find(request);
+    if (it == requests_.end() || ops_.at(it->second).phase != Phase::ExternalCriticalSection)
+        throw std::logic_error("external request does not own a lock");
+    release(it->second);
+}
+
+void ClientEngine::poll_external(std::vector<LockEvent> &events) {
+    if (!external_ready_)
+        throw std::logic_error("external client has not started");
+    if (!server_stopped_) {
+        net_.poll_into(external_completions_);
+        for (const auto &event : external_completions_)
+            handle(event);
+        if (external_stopping_)
+            stop_if_drained();
+    }
+    // Give the caller the entire batch and reuse its previous storage.
+    events.clear();
+    events.swap(external_events_);
+}
+
+void ClientEngine::stop_external() {
+    if (!external_ready_)
+        throw std::logic_error("external client has not started");
+    external_stopping_ = true;
+}
+
+void ClientEngine::run() {
+    if (cfg_.external_work)
+        throw std::logic_error("use external client methods");
+    latency_samples_.prepare(
+        LatencySamples::capacity_for(cfg_.duration_seconds, cfg_.latency_sample_capacity));
+    std::vector<rdma::Completion> completions;
+    completions.reserve(64);
+    start_barrier(completions);
     const auto start = Clock::now();
     measurement_begin_ = start + std::chrono::seconds(cfg_.warmup_seconds);
     measurement_end_ = measurement_begin_ + std::chrono::seconds(cfg_.duration_seconds);
     auto watchdog = measurement_end_ + std::chrono::seconds(cfg_.watchdog_seconds);
     while (true) {
         auto now = Clock::now();
-        if (now > watchdog) throw std::runtime_error("client watchdog timeout: fail closed");
+        if (now > watchdog)
+            throw std::runtime_error("client watchdog timeout: fail closed");
         if (now < measurement_end_) {
             for (size_t i = 0; i < ops_.size(); ++i) {
-                if (cfg_.handoff_gc &&
-                    retired_.size() + requests_.size() >= kGcRetainedLimit) break;
-                if (ops_[i].phase == Phase::Idle && !ops_[i].read_pending) submit(i);
+                if (cfg_.handoff_gc && retired_.size() + requests_.size() >= kGcRetainedLimit)
+                    break;
+                if (ops_[i].phase == Phase::Idle && !ops_[i].read_pending)
+                    submit(i);
             }
         }
         net_.poll_into(completions);
-        for (auto& event : completions) {
+        for (auto &event : completions) {
             handle(event);
-            if (!empty_sections_.empty()) finish_empty_sections();
+            if (!empty_sections_.empty())
+                finish_empty_sections();
         }
-        if (now >= measurement_end_ && requests_.empty() &&
-            markers_drained() && deferred_marker_slots_.empty() &&
-            retired_.empty() && awaited_.empty() && read_receipts_.empty() &&
-            empty_sections_.empty() &&
-            !stop_sent_) {
-            // Every read winner has consumed its normal HANDOFF, all local
-            // DMA has completed, and all retirements have been reclaimed.
-            // Keep the registered region alive until the all-client barrier.
-            net_.send(leader, message(Kind::Stop, cfg_.self));
-            stop_sent_ = true;
-        }
-        if (stop_sent_ && server_stopped_) break;
+        if (now >= measurement_end_)
+            stop_if_drained();
+        if (stop_sent_ && server_stopped_)
+            break;
     }
-    if (!awaited_.empty()) throw std::runtime_error("outstanding CQEs at completion");
+    if (!awaited_.empty())
+        throw std::runtime_error("outstanding CQEs at completion");
     print_result();
 }
 void ClientEngine::print_result() {
     if (latency_samples_.size() != completed_)
         throw std::runtime_error("latency sample count mismatch");
     const auto latency = latency_samples_.summarize();
-    const char* name = cfg_.backend == Backend::Cas ? "cas" :
-                       cfg_.backend == Backend::Mu ? "mu" : "handoff";
+    const char *name = cfg_.backend == Backend::Cas  ? "cas"
+                       : cfg_.backend == Backend::Mu ? "mu"
+                                                     : "handoff";
     std::cout << "RESULT {"
-              << "\"node\":" << cfg_.self
-              << ",\"backend\":\"" << name << "\""
+              << "\"node\":" << cfg_.self << ",\"backend\":\"" << name << "\""
               << ",\"locks\":" << cfg_.lock_count
               << ",\"critical_section_ops\":" << cfg_.critical_section_ops
               << ",\"handoff_gc\":" << (cfg_.handoff_gc ? 1 : 0)
               << ",\"gc_next_reclaimed\":" << gc_next_reclaimed_
               << ",\"gc_ack_records\":" << gc_ack_records_
-              << ",\"gc_ack_messages\":" << gc_ack_messages_
-              << ",\"workers\":" << cfg_.workers
+              << ",\"gc_ack_messages\":" << gc_ack_messages_ << ",\"workers\":" << cfg_.workers
               << ",\"outstanding_per_worker\":" << cfg_.outstanding
               << ",\"completed\":" << completed_
               << ",\"latency_samples\":" << latency_samples_.size()
@@ -612,15 +717,11 @@ void ClientEngine::print_result() {
               << ",\"total_p99_ns\":" << latency.total.p99
               << ",\"total_p999_ns\":" << latency.total.p999
               << ",\"handoffs_sent\":" << handoffs_sent_
-              << ",\"handoffs_received\":" << handoffs_received_
-              << ",\"late_next\":" << late_next_
+              << ",\"handoffs_received\":" << handoffs_received_ << ",\"late_next\":" << late_next_
               << ",\"activation_by_read\":" << activation_by_read_
               << ",\"activation_by_handoff\":" << activation_by_handoff_
-              << ",\"read_attempts\":" << read_attempts_
-              << ",\"local_probes\":" << local_probes_
-              << ",\"read_misses\":" << read_misses_
-              << ",\"read_skipped\":" << read_skipped_
-              << ",\"redundant_handoffs\":" << redundant_handoffs_
-              << "}" << std::endl;
+              << ",\"read_attempts\":" << read_attempts_ << ",\"local_probes\":" << local_probes_
+              << ",\"read_misses\":" << read_misses_ << ",\"read_skipped\":" << read_skipped_
+              << ",\"redundant_handoffs\":" << redundant_handoffs_ << "}" << std::endl;
 }
 } // namespace lock
